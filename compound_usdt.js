@@ -26,25 +26,31 @@ import { privateKeyToAccount } from "viem/accounts";
 import { mainnet } from "viem/chains";
 
 // ─── Config ──────────────────────────────────────────────────────────────────
+// Thay đổi các giá trị ở đây để tuỳ chỉnh simulation.
 
+// ── EOA (Externally Owned Account) ───────────────────────────────────────────
 // Anvil's default first test account — never use in production
-const PRIVATE_KEY =
+const EOA_PRIVATE_KEY =
   "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 
-// Compound v3 cUSDTv3 proxy (mainnet, fixed — won't change after upgrades)
-const COMET_USDT = "0x3Afdc9BCA9213A35503b077a6072F3D0d5AB0840";
+// ── Protocol addresses (mainnet, không thay đổi) ─────────────────────────────
+const COMET_USDT  = "0x3Afdc9BCA9213A35503b077a6072F3D0d5AB0840"; // cUSDTv3 proxy
+const USDT_ADDRESS = "0xdAC17F958D2ee523a2206206994597C13D831ec7"; // USDT token
+const LOCAL_RPC    = "http://127.0.0.1:8545";                      // Anvil RPC
 
-// USDT on Ethereum mainnet (6 decimals)
-const USDT_ADDRESS = "0xdAC17F958D2ee523a2206206994597C13D831ec7";
+// ── Amounts ───────────────────────────────────────────────────────────────────
+const DEPOSIT_AMOUNT   = parseUnits("1000", 6); // Step 1: EOA deposits
+const WITHDRAW_TO_EOA  = parseUnits("300",  6); // Step 2A: withdraw về chính chủ (EOA)
+const WITHDRAW_TO_CON  = parseUnits("200",  6); // Step 2B: withdraw về contract
+const C2C_DEPOSIT      = parseUnits("800",  6); // Step 3: contract deposits
+const C2C_WITHDRAW     = parseUnits("600",  6); // Step 3: contract withdraws
 
-// Anvil local fork RPC
-const LOCAL_RPC = "http://127.0.0.1:8545";
+// ── Contract addresses (configurable) ────────────────────────────────────────
+// Step 2B & Step 3 receiver: thay bằng bất kỳ contract address nào trên mainnet
+const RECIPIENT_CONTRACT = "0xBE0eB53F46cd790Cd13851d5EFf43D12404d33E8"; // Binance Cold Wallet
 
-// Amount to deposit: 1000 USDT
-const DEPOSIT_AMOUNT = parseUnits("1000", 6);
-// Contract address that will receive the withdrawn USDT
-// Using Binance Cold Wallet — a well-known mainnet contract
-const RECIPIENT_CONTRACT = "0xBE0eB53F46cd790Cd13851d5EFf43D12404d33E8";
+// Step 3 sender: contract sẽ bị impersonate bởi Anvil để deposit/withdraw
+const SENDER_CONTRACT    = "0x5a52E96BAcdaBb82fd05763E25335261B270Efcb";  // Binance Hot Wallet 4
 
 // ─── ABIs ────────────────────────────────────────────────────────────────────
 
@@ -249,7 +255,7 @@ async function main() {
     transport: http(LOCAL_RPC),
   });
 
-  const account = privateKeyToAccount(PRIVATE_KEY);
+  const account = privateKeyToAccount(EOA_PRIVATE_KEY);
 
   const walletClient = createWalletClient({
     account,
@@ -432,9 +438,7 @@ async function main() {
   // STEP 2A — WITHDRAW TO SELF (chính chủ)
   // ════════════════════════════════════════════════════════════════
 
-  const WITHDRAW_SELF = parseUnits("300", 6);
-
-  console.log(`\n[Step 2A] withdraw() — Rút ${fmt(WITHDRAW_SELF, 6, "USDT")} về chính chủ (${account.address})…`);
+  console.log(`\n[Step 2A] withdraw() — Rút ${fmt(WITHDRAW_TO_EOA, 6, "USDT")} về EOA (${account.address})…`);
 
   const selfUsdtBefore = await publicClient.readContract({
     address: USDT_ADDRESS,
@@ -453,7 +457,7 @@ async function main() {
     address: COMET_USDT,
     abi: COMET_ABI,
     functionName: "withdraw",
-    args: [USDT_ADDRESS, WITHDRAW_SELF],
+    args: [USDT_ADDRESS, WITHDRAW_TO_EOA],
     account: account.address,
   });
   const withdrawSelfHash = await walletClient.writeContract(withdrawSelfRequest);
@@ -486,9 +490,7 @@ async function main() {
   // STEP 2B — WITHDRAW TO CONTRACT ADDRESS
   // ════════════════════════════════════════════════════════════════
 
-  const WITHDRAW_CONTRACT = parseUnits("200", 6);
-
-  console.log(`\n[Step 2B] withdrawTo() — Rút ${fmt(WITHDRAW_CONTRACT, 6, "USDT")} về contract (${RECIPIENT_CONTRACT})…`);
+  console.log(`\n[Step 2B] withdrawTo() — Rút ${fmt(WITHDRAW_TO_CON, 6, "USDT")} về contract (${RECIPIENT_CONTRACT})…`);
 
   const recipientUsdtBefore = await publicClient.readContract({
     address: USDT_ADDRESS,
@@ -507,7 +509,7 @@ async function main() {
     address: COMET_USDT,
     abi: COMET_ABI,
     functionName: "withdrawTo",
-    args: [RECIPIENT_CONTRACT, USDT_ADDRESS, WITHDRAW_CONTRACT],
+    args: [RECIPIENT_CONTRACT, USDT_ADDRESS, WITHDRAW_TO_CON],
     account: account.address,
   });
   const withdrawToHash = await walletClient.writeContract(withdrawToRequest);
@@ -537,6 +539,141 @@ async function main() {
   console.log(`    cUSDTv3 sau  : ${fmt(ownerCUsdtAfter2b)}`);
   console.log(`    Δ cUSDTv3    : -${fmt(ownerCUsdtBefore2b - ownerCUsdtAfter2b)}`);
 
+  // ════════════════════════════════════════════════════════════════
+  // STEP 3 — CONTRACT → CONTRACT
+  // SENDER_CONTRACT impersonated on Anvil: deposits USDT, then
+  // withdraws to RECIPIENT_CONTRACT (both are contracts, not EOAs)
+  // ════════════════════════════════════════════════════════════════
+
+  console.log(`\n[Step 3] Contract → Contract demo`);
+  console.log(`  Sender   contract : ${SENDER_CONTRACT}`);
+  console.log(`  Receiver contract : ${RECIPIENT_CONTRACT}`);
+
+  // Give SENDER_CONTRACT enough ETH for gas (Anvil allows this)
+  await publicClient.request({
+    method: "anvil_setBalance",
+    params: [SENDER_CONTRACT, "0x56BC75E2D63100000"], // 100 ETH
+  });
+
+  // Impersonate SENDER_CONTRACT — Anvil lets any address sign txs this way
+  await publicClient.request({
+    method: "anvil_impersonateAccount",
+    params: [SENDER_CONTRACT],
+  });
+
+  // Fund SENDER_CONTRACT with USDT via whale
+  await fundWithUsdt(publicClient, SENDER_CONTRACT, parseUnits("2000", 6));
+
+  // Wallet client acting AS the sender contract
+  const senderContractWallet = createWalletClient({
+    account: SENDER_CONTRACT,
+    chain: mainnet,
+    transport: http(LOCAL_RPC),
+  });
+
+  // ── Read initial balances ──────────────────────────────────────
+  const sc_usdtInit  = await publicClient.readContract({
+    address: USDT_ADDRESS, abi: USDT_ABI,
+    functionName: "balanceOf", args: [SENDER_CONTRACT],
+  });
+  const sc_cUsdtInit = await publicClient.readContract({
+    address: COMET_USDT, abi: COMET_ABI,
+    functionName: "balanceOf", args: [SENDER_CONTRACT],
+  });
+  const rc_usdtInit  = await publicClient.readContract({
+    address: USDT_ADDRESS, abi: USDT_ABI,
+    functionName: "balanceOf", args: [RECIPIENT_CONTRACT],
+  });
+
+  console.log(`\n── Balances trước Step 3 ─────────────────────────────────────`);
+  console.log(`  [SENDER  contract] USDT    : ${fmt(sc_usdtInit)}`);
+  console.log(`  [SENDER  contract] cUSDTv3 : ${fmt(sc_cUsdtInit)}`);
+  console.log(`  [RECEIVER contract] USDT   : ${fmt(rc_usdtInit)}`);
+
+  // ── SENDER_CONTRACT: reset allowance → approve → supply ───────
+  const sc_allowance = await publicClient.readContract({
+    address: USDT_ADDRESS, abi: USDT_ABI,
+    functionName: "allowance", args: [SENDER_CONTRACT, COMET_USDT],
+  });
+  if (sc_allowance > 0n) {
+    const h = await senderContractWallet.writeContract({
+      address: USDT_ADDRESS, abi: USDT_ABI,
+      functionName: "approve", args: [COMET_USDT, 0n],
+    });
+    await publicClient.waitForTransactionReceipt({ hash: h });
+  }
+
+  const approveHash3 = await senderContractWallet.writeContract({
+    address: USDT_ADDRESS, abi: USDT_ABI,
+    functionName: "approve", args: [COMET_USDT, C2C_DEPOSIT],
+  });
+  await publicClient.waitForTransactionReceipt({ hash: approveHash3 });
+  console.log(`\n  USDT approved by sender contract ✓`);
+
+  const { request: supplyReq3 } = await publicClient.simulateContract({
+    address: COMET_USDT, abi: COMET_ABI,
+    functionName: "supply",
+    args: [USDT_ADDRESS, C2C_DEPOSIT],
+    account: SENDER_CONTRACT,
+  });
+  const supplyHash3 = await senderContractWallet.writeContract(supplyReq3);
+  await publicClient.waitForTransactionReceipt({ hash: supplyHash3 });
+  console.log(`  supply() from sender contract ✓  (${fmt(C2C_DEPOSIT)} deposited)`);
+
+  // Advance time 30 days for interest on sender contract's deposit
+  await publicClient.request({ method: "evm_increaseTime", params: [30 * 24 * 60 * 60] });
+  await publicClient.request({ method: "evm_mine", params: [] });
+
+  const sc_cUsdtAfterDeposit = await publicClient.readContract({
+    address: COMET_USDT, abi: COMET_ABI,
+    functionName: "balanceOf", args: [SENDER_CONTRACT],
+  });
+  const sc_interest = sc_cUsdtAfterDeposit > C2C_DEPOSIT
+    ? sc_cUsdtAfterDeposit - C2C_DEPOSIT : 0n;
+
+  console.log(`  ⏩  +30 ngày → cUSDTv3: ${fmt(sc_cUsdtAfterDeposit)}  (lãi: +${fmt(sc_interest)})`);
+
+  // ── SENDER_CONTRACT: withdrawTo RECIPIENT_CONTRACT ────────────
+  const { request: withdrawReq3 } = await publicClient.simulateContract({
+    address: COMET_USDT, abi: COMET_ABI,
+    functionName: "withdrawTo",
+    args: [RECIPIENT_CONTRACT, USDT_ADDRESS, C2C_WITHDRAW],
+    account: SENDER_CONTRACT,
+  });
+  const withdrawHash3 = await senderContractWallet.writeContract(withdrawReq3);
+  const withdrawReceipt3 = await publicClient.waitForTransactionReceipt({ hash: withdrawHash3 });
+
+  console.log(`  withdrawTo() contract→contract ✓`);
+  console.log(`  Tx hash  : ${withdrawHash3}`);
+  console.log(`  Gas used : ${withdrawReceipt3.gasUsed.toLocaleString()} units`);
+
+  // Stop impersonating
+  await publicClient.request({
+    method: "anvil_stopImpersonatingAccount",
+    params: [SENDER_CONTRACT],
+  });
+
+  // ── Read final balances ────────────────────────────────────────
+  const sc_usdtFinal  = await publicClient.readContract({
+    address: USDT_ADDRESS, abi: USDT_ABI,
+    functionName: "balanceOf", args: [SENDER_CONTRACT],
+  });
+  const sc_cUsdtFinal = await publicClient.readContract({
+    address: COMET_USDT, abi: COMET_ABI,
+    functionName: "balanceOf", args: [SENDER_CONTRACT],
+  });
+  const rc_usdtFinal  = await publicClient.readContract({
+    address: USDT_ADDRESS, abi: USDT_ABI,
+    functionName: "balanceOf", args: [RECIPIENT_CONTRACT],
+  });
+
+  console.log(`\n── Balances sau Step 3 ───────────────────────────────────────`);
+  console.log(`  [SENDER  contract] USDT    trước: ${fmt(sc_usdtInit)}    sau: ${fmt(sc_usdtFinal)}`);
+  console.log(`  [SENDER  contract] cUSDTv3 trước: ${fmt(sc_cUsdtInit)}  sau: ${fmt(sc_cUsdtFinal)}`);
+  console.log(`  [SENDER  contract] Lãi kiếm được: +${fmt(sc_interest)}`);
+  console.log(`  [RECEIVER contract] USDT   trước: ${fmt(rc_usdtInit)}    sau: ${fmt(rc_usdtFinal)}`);
+  console.log(`  [RECEIVER contract] Δ USDT      : +${fmt(rc_usdtFinal - rc_usdtInit)}`);
+
   // ── Final balances & summary ──────────────────────────────────────────────
 
   const finalOwnerUsdt = await publicClient.readContract({
@@ -546,19 +683,24 @@ async function main() {
     args: [account.address],
   });
   const finalCUsdt = ownerCUsdtAfter2b;
-  const totalWithdrawn = WITHDRAW_SELF + WITHDRAW_CONTRACT;
+  const totalWithdrawn = WITHDRAW_TO_EOA + WITHDRAW_TO_CON;
 
   console.log("\n═══════════════════════════════════════════════════════════");
   console.log("  Tổng kết (Summary)");
   console.log("═══════════════════════════════════════════════════════════");
+  console.log(`  --- EOA wallet (Step 1 & 2) ---`);
   console.log(`  Đã nạp (Deposited)              : ${fmt(DEPOSIT_AMOUNT)}`);
   console.log(`  Lãi kiếm được / 30 ngày         : +${fmt(totalInterest)}`);
-  console.log(`  Rút về chính chủ (Step 2A)      : ${fmt(WITHDRAW_SELF)}`);
-  console.log(`  Rút về contract  (Step 2B)      : ${fmt(WITHDRAW_CONTRACT)}`);
-  console.log(`  Tổng đã rút                     : ${fmt(totalWithdrawn)}`);
+  console.log(`  Rút về chính chủ   (Step 2A)    : ${fmt(WITHDRAW_TO_EOA)}`);
+  console.log(`  Rút về contract    (Step 2B)    : ${fmt(WITHDRAW_TO_CON)}`);
   console.log(`  Còn lại trong Compound          : ${fmt(finalCUsdt)}`);
   console.log(`  USDT ví chính chủ (cuối)        : ${fmt(finalOwnerUsdt)}`);
-  console.log(`  USDT tại contract recipient     : ${fmt(recipientUsdtAfter)}`);
+  console.log(`  --- Contract → Contract (Step 3) ---`);
+  console.log(`  Đã nạp (contract sender)        : ${fmt(C2C_DEPOSIT)}`);
+  console.log(`  Lãi kiếm được / 30 ngày         : +${fmt(sc_interest)}`);
+  console.log(`  Rút về contract receiver        : ${fmt(C2C_WITHDRAW)}`);
+  console.log(`  Còn lại trong Compound          : ${fmt(sc_cUsdtFinal)}`);
+  console.log(`  USDT tại contract receiver      : ${fmt(rc_usdtFinal)}`);
   console.log("  All steps completed successfully ✓");
 }
 

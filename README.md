@@ -4,11 +4,12 @@ Simulate **deposit (supply)** and **withdraw** on the Compound v3 USDT market on
 
 ## Contract Addresses (Mainnet)
 
-| Contract | Address |
+| Role | Address |
 |---|---|
 | cUSDTv3 Comet Proxy | `0x3Afdc9BCA9213A35503b077a6072F3D0d5AB0840` |
 | USDT | `0xdAC17F958D2ee523a2206206994597C13D831ec7` |
-| Recipient Contract (demo) | `0xBE0eB53F46cd790Cd13851d5EFf43D12404d33E8` |
+| Sender contract (Step 3) | `0x5a52E96BAcdaBb82fd05763E25335261B270Efcb` (Binance Hot Wallet 4) |
+| Receiver contract (Step 2B & 3) | `0xBE0eB53F46cd790Cd13851d5EFf43D12404d33E8` (Binance Cold Wallet) |
 
 ## Prerequisites
 
@@ -24,6 +25,8 @@ npm install
 ## Step 1 — Start Anvil Fork
 
 No API key needed — use a free public RPC:
+
+cast block-number --rpc-url https://eth.llamarpc.com -> lay block number
 
 ```bash
 # Option A: Ankr (recommended)
@@ -44,13 +47,33 @@ Anvil will log its RPC endpoint: `http://127.0.0.1:8545`
 node compound_usdt.js
 ```
 
+## Configuration
+
+Tất cả giá trị có thể tuỳ chỉnh nằm trong phần `Config` ở đầu file [compound_usdt.js](compound_usdt.js):
+
+| Constant | Mô tả | Mặc định |
+|---|---|---|
+| `EOA_PRIVATE_KEY` | Private key của EOA test (Anvil default) | `0xac09...` |
+| `DEPOSIT_AMOUNT` | EOA nạp bao nhiêu USDT | `1000` |
+| `WITHDRAW_TO_EOA` | EOA rút về chính mình (Step 2A) | `300` |
+| `WITHDRAW_TO_CON` | EOA rút về contract (Step 2B) | `200` |
+| `RECIPIENT_CONTRACT` | **Contract address nhận USDT** (Step 2B & 3) | Binance Cold Wallet |
+| `SENDER_CONTRACT` | Contract address bị impersonate (Step 3) | Binance Hot Wallet 4 |
+| `C2C_DEPOSIT` | Contract sender nạp bao nhiêu USDT | `800` |
+| `C2C_WITHDRAW` | Contract sender rút bao nhiêu USDT | `600` |
+
+Ví dụ đổi contract nhận sang Uniswap V3 Router:
+```js
+const RECIPIENT_CONTRACT = "0xE592427A0AEce92De3Edee1F18E0157C05861564";
+```
+
 ## What the Script Does
 
 ```
-Step 0   Fund test wallet via whale impersonation (Anvil-only trick)
-         └─ Impersonate Binance hot wallet, transfer 5000 USDT
+Step 0   Fund EOA via whale impersonation (Anvil-only trick)
+         └─ Impersonate Binance hot wallet, transfer 5000 USDT to EOA
 
-Step 1   Deposit (supply) 1000 USDT into Compound v3
+Step 1   EOA deposit (supply) 1000 USDT into Compound v3
          ├─ Reset USDT allowance to 0  (USDT quirk — mandatory)
          ├─ Approve Comet to spend USDT
          ├─ simulateContract(supply)   ← dry-run, no gas spent
@@ -59,13 +82,23 @@ Step 1   Deposit (supply) 1000 USDT into Compound v3
          ⏩  Advance time 30 days (evm_increaseTime + evm_mine)
             Interest accrues passively — no extra tx needed
 
-Step 2A  withdraw() → chính chủ (300 USDT)
-         ├─ USDT arrives back in the test wallet
+Step 2A  EOA → EOA: withdraw() 300 USDT về chính chủ
+         ├─ USDT arrives back in the EOA wallet
          └─ Balance report: trước / sau / delta
 
-Step 2B  withdrawTo() → contract address (200 USDT)
-         ├─ USDT arrives at 0xBE0eB...8e3643 (contract, not EOA)
+Step 2B  EOA → Contract: withdrawTo() 200 USDT về RECIPIENT_CONTRACT
+         ├─ USDT arrives at RECIPIENT_CONTRACT (contract, not EOA)
          └─ Balance report: trước / sau / delta
+
+Step 3   Contract → Contract (cả sender lẫn receiver đều là contract)
+         ├─ anvil_setBalance   → cấp ETH cho SENDER_CONTRACT (gas)
+         ├─ anvil_impersonateAccount → Anvil ký tx thay SENDER_CONTRACT
+         ├─ Fund SENDER_CONTRACT 2000 USDT từ whale
+         ├─ SENDER_CONTRACT approve + supply(800 USDT) → Compound
+         ├─ ⏩  Tua thêm 30 ngày → lãi tích lũy cho SENDER_CONTRACT
+         ├─ SENDER_CONTRACT withdrawTo(RECIPIENT_CONTRACT, 600 USDT)
+         ├─ Balance report: sender trước/sau, receiver trước/sau, lãi
+         └─ anvil_stopImpersonatingAccount
 ```
 
 ## Interest Calculation — Is It Accurate?
@@ -108,11 +141,45 @@ const hash = await walletClient.writeContract(request);
 
 ### withdraw vs withdrawTo (Compound v3)
 
-| Function | Recipient | Use case |
-|---|---|---|
-| `withdraw(asset, amount)` | `msg.sender` (chính chủ) | Rút về ví của mình |
-| `withdrawTo(to, asset, amount)` | Any address / contract | Rút về ví hoặc contract khác |
-| `supply(asset, amount)` | — | Nạp vào Compound |
+| Function | Caller | Recipient | Use case |
+|---|---|---|---|
+| `supply(asset, amount)` | EOA hoặc contract | — | Nạp vào Compound |
+| `withdraw(asset, amount)` | EOA hoặc contract | `msg.sender` | Rút về chính mình |
+| `withdrawTo(to, asset, amount)` | EOA hoặc contract | Bất kỳ địa chỉ / contract | Rút về địa chỉ khác |
+
+### Contract-to-Contract trên Anvil
+
+Anvil cho phép **impersonate** bất kỳ địa chỉ nào — kể cả contract — bằng `anvil_impersonateAccount`. Contract không có private key, nhưng Anvil sẽ ký thay:
+
+```js
+// 1. Cấp ETH để trả gas
+await publicClient.request({
+  method: "anvil_setBalance",
+  params: [CONTRACT_ADDR, "0x56BC75E2D63100000"], // 100 ETH
+});
+
+// 2. Bật impersonation
+await publicClient.request({
+  method: "anvil_impersonateAccount",
+  params: [CONTRACT_ADDR],
+});
+
+// 3. Tạo walletClient với account = contract address
+const contractWallet = createWalletClient({
+  account: CONTRACT_ADDR,
+  chain: mainnet,
+  transport: http(LOCAL_RPC),
+});
+
+// 4. Gửi tx bình thường — Anvil ký thay contract
+await contractWallet.writeContract({ ... });
+
+// 5. Tắt impersonation khi xong
+await publicClient.request({
+  method: "anvil_stopImpersonatingAccount",
+  params: [CONTRACT_ADDR],
+});
+```
 
 USDT is the **base asset** of this Comet instance.  
 `balanceOf` already reflects accrued interest in real-time — no cToken exchange-rate math needed.
@@ -152,11 +219,11 @@ USDT is the **base asset** of this Comet instance.
   cUSDTv3 balance now    : 1003.287 USDT
   Interest earned (30d)  : +3.287 USDT
 
-[Step 2A] withdraw() — Rút 300.0 USDT về chính chủ…
+[Step 2A] withdraw() — Rút 300.0 USDT về EOA…
   Tx hash  : 0xabc...
   Gas used : ~65,000 units
 
-  Balances (chính chủ):
+  Balances (EOA):
     USDT  trước  : 4000.0 USDT
     USDT  sau    : 4300.0 USDT
     Δ USDT       : +300.0 USDT
