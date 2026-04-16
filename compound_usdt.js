@@ -411,6 +411,15 @@ async function main() {
   // Advance time so interest accrues before any withdrawal
   // ════════════════════════════════════════════════════════════════
 
+  // Read supply rate before time advance — used to compute theoretical interest
+  // on the deposited amount only (ignores any pre-existing balance)
+  const util12 = await publicClient.readContract({
+    address: COMET_USDT, abi: COMET_ABI, functionName: "getUtilization",
+  });
+  const ratePerSec12 = await publicClient.readContract({
+    address: COMET_USDT, abi: COMET_ABI, functionName: "getSupplyRate", args: [util12],
+  });
+
   // Advance time by 30 days (Compound v3 accrues interest per second)
   await publicClient.request({
     method: "evm_increaseTime",
@@ -419,16 +428,19 @@ async function main() {
   await publicClient.request({ method: "evm_mine", params: [] });
   console.log("\n  ⏩  Advanced time by 30 days + mined 1 block to accrue interest ✓");
 
-  // Snapshot cUSDT balance after 30 days — this is what accrued interest looks like
+  // Theoretical interest on the deposited amount only:
+  //   interest = depositAmount × ratePerSec × 2592000s / 1e18
+  // This avoids measuring interest on any pre-existing Compound balance.
+  const SECONDS_30D = 2592000n;
+  const totalInterest = DEPOSIT_AMOUNT * BigInt(ratePerSec12) * SECONDS_30D / (10n ** 18n);
+
+  // Snapshot cUSDT balance after 30 days (for display)
   const cUsdtAfter30d = await publicClient.readContract({
     address: COMET_USDT,
     abi: COMET_ABI,
     functionName: "balanceOf",
     args: [account.address],
   });
-  const totalInterest = cUsdtAfter30d > DEPOSIT_AMOUNT
-    ? cUsdtAfter30d - DEPOSIT_AMOUNT
-    : 0n;
 
   console.log("\n── Interest Accrued (after 30 days) ─────────────────────────");
   console.log(`  Deposited              : ${fmt(DEPOSIT_AMOUNT)}`);
@@ -619,6 +631,14 @@ async function main() {
   if (supplyReceipt3.status === "reverted") throw new Error("Step 3: supplyUsdt() reverted");
   console.log(`\n  supplyUsdt(${fmt(C2C_DEPOSIT)}) ✓  — Compound thấy sender = ${VAULT_ADDRESS}`);
 
+  // Read supply rate before time advance for theoretical interest on C2C_DEPOSIT only
+  const util3 = await publicClient.readContract({
+    address: COMET_USDT, abi: COMET_ABI, functionName: "getUtilization",
+  });
+  const ratePerSec3 = await publicClient.readContract({
+    address: COMET_USDT, abi: COMET_ABI, functionName: "getSupplyRate", args: [util3],
+  });
+
   // Advance time 30 days
   await publicClient.request({ method: "evm_increaseTime", params: [30 * 24 * 60 * 60] });
   await publicClient.request({ method: "evm_mine", params: [] });
@@ -627,9 +647,8 @@ async function main() {
     address: COMET_USDT, abi: COMET_ABI,
     functionName: "balanceOf", args: [VAULT_ADDRESS],
   });
-  const sc_expectedBase = sc_cUsdtInit + C2C_DEPOSIT;
-  const sc_interest = sc_cUsdtAfterDeposit > sc_expectedBase
-    ? sc_cUsdtAfterDeposit - sc_expectedBase : 0n;
+  // Theoretical interest on C2C_DEPOSIT amount only
+  const sc_interest = C2C_DEPOSIT * BigInt(ratePerSec3) * SECONDS_30D / (10n ** 18n);
   console.log(`  ⏩  +30 ngày → cUSDTv3: ${fmt(sc_cUsdtAfterDeposit)}  (lãi: +${fmt(sc_interest)})`);
 
   // EOA gọi vault.withdrawToRecipient() → vault gọi Compound.withdrawTo(RECIPIENT_CONTRACT)
@@ -791,10 +810,12 @@ async function main() {
   await publicClient.waitForTransactionReceipt({ hash: supplyHash4 });
   console.log(`\n  supplyUsdt(${fmt(S4_SUPPLY)}) ✓  — caller: EOA address`);
 
-  // Đọc balance ngay sau supply — dùng làm baseline tính lãi
-  const s4_cUsdtAfterSupply_baseline = await publicClient.readContract({
-    address: COMET_USDT, abi: COMET_ABI,
-    functionName: "balanceOf", args: [account.address],
+  // Read supply rate before time advance for theoretical interest on S4_SUPPLY only
+  const util4 = await publicClient.readContract({
+    address: COMET_USDT, abi: COMET_ABI, functionName: "getUtilization",
+  });
+  const ratePerSec4 = await publicClient.readContract({
+    address: COMET_USDT, abi: COMET_ABI, functionName: "getSupplyRate", args: [util4],
   });
 
   // Tua 30 ngày để tích lãi
@@ -805,9 +826,8 @@ async function main() {
     address: COMET_USDT, abi: COMET_ABI,
     functionName: "balanceOf", args: [account.address],
   });
-  // Lãi = balance sau 30 ngày - balance ngay sau supply (baseline)
-  const s4_interest = s4_cUsdtAfterSupply > s4_cUsdtAfterSupply_baseline
-    ? s4_cUsdtAfterSupply - s4_cUsdtAfterSupply_baseline : 0n;
+  // Theoretical interest on S4_SUPPLY amount only
+  const s4_interest = S4_SUPPLY * BigInt(ratePerSec4) * SECONDS_30D / (10n ** 18n);
   console.log(`  ⏩  +30 ngày → cUSDTv3: ${fmt(s4_cUsdtAfterSupply)}  (lãi: +${fmt(s4_interest)})`);
 
   // EOA gọi withdrawToRecipient() — USDT đi thẳng đến RECIPIENT_CONTRACT
