@@ -21,9 +21,12 @@ import {
   parseUnits,
   formatUnits,
   getContract,
+  encodeFunctionData,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { mainnet } from "viem/chains";
+import { execSync } from "child_process";
+import { readFileSync } from "fs";
 
 // ─── Config ──────────────────────────────────────────────────────────────────
 // Thay đổi các giá trị ở đây để tuỳ chỉnh simulation.
@@ -607,17 +610,18 @@ async function main() {
     address: USDT_ADDRESS, abi: USDT_ABI,
     functionName: "approve", args: [COMET_USDT, C2C_DEPOSIT],
   });
-  await publicClient.waitForTransactionReceipt({ hash: approveHash3 });
+  const approveReceipt3 = await publicClient.waitForTransactionReceipt({ hash: approveHash3 });
+  if (approveReceipt3.status === "reverted") throw new Error("Step 3: USDT approve reverted");
   console.log(`\n  USDT approved by sender contract ✓`);
 
-  const { request: supplyReq3 } = await publicClient.simulateContract({
+  // Dùng writeContract trực tiếp — simulateContract conflict với impersonated account
+  const supplyHash3 = await senderContractWallet.writeContract({
     address: COMET_USDT, abi: COMET_ABI,
     functionName: "supply",
     args: [USDT_ADDRESS, C2C_DEPOSIT],
-    account: SENDER_CONTRACT,
   });
-  const supplyHash3 = await senderContractWallet.writeContract(supplyReq3);
-  await publicClient.waitForTransactionReceipt({ hash: supplyHash3 });
+  const supplyReceipt3 = await publicClient.waitForTransactionReceipt({ hash: supplyHash3 });
+  if (supplyReceipt3.status === "reverted") throw new Error("Step 3: supply() reverted");
   console.log(`  supply() from sender contract ✓  (${fmt(C2C_DEPOSIT)} deposited)`);
 
   // Advance time 30 days for interest on sender contract's deposit
@@ -628,22 +632,26 @@ async function main() {
     address: COMET_USDT, abi: COMET_ABI,
     functionName: "balanceOf", args: [SENDER_CONTRACT],
   });
-  const sc_interest = sc_cUsdtAfterDeposit > C2C_DEPOSIT
-    ? sc_cUsdtAfterDeposit - C2C_DEPOSIT : 0n;
+  // Lãi = balance sau 30 ngày - (balance ban đầu + số tiền vừa nạp)
+  const sc_expectedBase = sc_cUsdtInit + C2C_DEPOSIT;
+  const sc_interest = sc_cUsdtAfterDeposit > sc_expectedBase
+    ? sc_cUsdtAfterDeposit - sc_expectedBase : 0n;
 
   console.log(`  ⏩  +30 ngày → cUSDTv3: ${fmt(sc_cUsdtAfterDeposit)}  (lãi: +${fmt(sc_interest)})`);
 
+  // Rút tối đa C2C_WITHDRAW nhưng không vượt quá số dư thực tế
+  const safeWithdraw3 = sc_cUsdtAfterDeposit >= C2C_WITHDRAW ? C2C_WITHDRAW : sc_cUsdtAfterDeposit;
+
   // ── SENDER_CONTRACT: withdrawTo RECIPIENT_CONTRACT ────────────
-  const { request: withdrawReq3 } = await publicClient.simulateContract({
+  const withdrawHash3 = await senderContractWallet.writeContract({
     address: COMET_USDT, abi: COMET_ABI,
     functionName: "withdrawTo",
-    args: [RECIPIENT_CONTRACT, USDT_ADDRESS, C2C_WITHDRAW],
-    account: SENDER_CONTRACT,
+    args: [RECIPIENT_CONTRACT, USDT_ADDRESS, safeWithdraw3],
   });
-  const withdrawHash3 = await senderContractWallet.writeContract(withdrawReq3);
   const withdrawReceipt3 = await publicClient.waitForTransactionReceipt({ hash: withdrawHash3 });
+  if (withdrawReceipt3.status === "reverted") throw new Error("Step 3: withdrawTo() reverted");
 
-  console.log(`  withdrawTo() contract→contract ✓`);
+  console.log(`  withdrawTo() contract→contract ✓  (rút ${fmt(safeWithdraw3)})`);
   console.log(`  Tx hash  : ${withdrawHash3}`);
   console.log(`  Gas used : ${withdrawReceipt3.gasUsed.toLocaleString()} units`);
 
@@ -674,6 +682,163 @@ async function main() {
   console.log(`  [RECEIVER contract] USDT   trước: ${fmt(rc_usdtInit)}    sau: ${fmt(rc_usdtFinal)}`);
   console.log(`  [RECEIVER contract] Δ USDT      : +${fmt(rc_usdtFinal - rc_usdtInit)}`);
 
+  // ════════════════════════════════════════════════════════════════
+  // STEP 4 — EIP-7702: Upgrade EOA → Smart Account
+  //
+  // EOA ký authorization → Anvil set code EOA = CompoundDelegate
+  // Sau đó EOA tự gọi supplyUsdt / withdrawToRecipient như contract
+  // Compound thấy EOA address là supplier — không qua proxy
+  // ════════════════════════════════════════════════════════════════
+
+  console.log("\n[Step 4] EIP-7702 — Upgrade EOA thành smart account…");
+  console.log(`  EOA: ${account.address}`);
+
+  // Compile CompoundDelegate nếu chưa có artifact
+  execSync("forge build --silent", { cwd: process.cwd(), stdio: "pipe" });
+  const artifact = JSON.parse(
+    readFileSync("out/CompoundDelegate.sol/CompoundDelegate.json", "utf8")
+  );
+  const DELEGATE_ABI      = artifact.abi;
+  const DELEGATE_BYTECODE = artifact.bytecode.object;
+
+  // Deploy implementation contract (chỉ là code template — không giữ state)
+  const deployHash = await walletClient.deployContract({
+    abi: DELEGATE_ABI,
+    bytecode: DELEGATE_BYTECODE,
+  });
+  const { contractAddress: implAddress } =
+    await publicClient.waitForTransactionReceipt({ hash: deployHash });
+  console.log(`  Implementation deployed: ${implAddress}`);
+
+  // EOA ký EIP-7702 authorization — cho phép dùng code của implAddress
+  const authorization = await walletClient.signAuthorization({
+    contractAddress: implAddress,
+  });
+  console.log(`  EIP-7702 authorization signed ✓`);
+
+  // Tx 1: chỉ set code — không kèm data
+  // (kết hợp authorizationList + data self-call có edge case trên Anvil)
+  const upgradeHash = await walletClient.sendTransaction({
+    authorizationList: [authorization],
+    to: account.address,
+    data: "0x",
+  });
+  await publicClient.waitForTransactionReceipt({ hash: upgradeHash });
+
+  // Xác nhận code đã được set — EIP-7702 delegation designator = 0xef0100 + implAddress
+  const eoaCode = await publicClient.getCode({ address: account.address });
+  const expectedPrefix = ("0xef0100" + implAddress.slice(2).toLowerCase());
+  if (!eoaCode || eoaCode.toLowerCase() !== expectedPrefix) {
+    throw new Error(
+      `EIP-7702 code not set.\n  Expected: ${expectedPrefix}\n  Got:      ${eoaCode}`
+    );
+  }
+  console.log(`  EOA code set ✓  (delegation → ${implAddress})`);
+
+  // Tx 2: gọi setRecipient riêng — lúc này EOA đã có code
+  const setRecipientHash = await walletClient.writeContract({
+    address: account.address,
+    abi: DELEGATE_ABI,
+    functionName: "setRecipient",
+    args: [RECIPIENT_CONTRACT],
+  });
+  const setRecipientReceipt = await publicClient.waitForTransactionReceipt({ hash: setRecipientHash });
+  if (setRecipientReceipt.status === "reverted") throw new Error("setRecipient() reverted");
+  console.log(`  Recipient configured → ${RECIPIENT_CONTRACT}`);
+
+  // Verify qua storage slot 0 trực tiếp (tránh eth_call delegation bug trên Anvil nightly)
+  const slot0 = await publicClient.getStorageAt({
+    address: account.address,
+    slot: "0x0000000000000000000000000000000000000000000000000000000000000000",
+  });
+  const verifiedRecipient = slot0 ? ("0x" + slot0.slice(-40)) : null;
+  if (verifiedRecipient?.toLowerCase() !== RECIPIENT_CONTRACT.toLowerCase()) {
+    throw new Error(`recipient mismatch: storage=${verifiedRecipient}`);
+  }
+  console.log(`  Verified recipient (storage slot 0): ${verifiedRecipient} ✓`);
+
+  // Fund thêm USDT để test Step 4 độc lập
+  await fundWithUsdt(publicClient, account.address, parseUnits("2000", 6));
+
+  // Snapshot balances trước
+  const s4_usdtBefore  = await publicClient.readContract({
+    address: USDT_ADDRESS, abi: USDT_ABI,
+    functionName: "balanceOf", args: [account.address],
+  });
+  const s4_cUsdtBefore = await publicClient.readContract({
+    address: COMET_USDT, abi: COMET_ABI,
+    functionName: "balanceOf", args: [account.address],
+  });
+  const s4_rcBefore = await publicClient.readContract({
+    address: USDT_ADDRESS, abi: USDT_ABI,
+    functionName: "balanceOf", args: [RECIPIENT_CONTRACT],
+  });
+
+  console.log(`\n── Balances trước Step 4 ─────────────────────────────────────`);
+  console.log(`  [EOA] USDT    : ${fmt(s4_usdtBefore)}`);
+  console.log(`  [EOA] cUSDTv3 : ${fmt(s4_cUsdtBefore)}`);
+  console.log(`  [Recipient]   : ${fmt(s4_rcBefore)}`);
+
+  // EOA gọi supplyUsdt() — Compound nhìn thấy EOA là supplier
+  const S4_SUPPLY   = parseUnits("500", 6);
+  const S4_WITHDRAW = parseUnits("300", 6);
+
+  const supplyHash4 = await walletClient.sendTransaction({
+    to: account.address,
+    data: encodeFunctionData({
+      abi: DELEGATE_ABI,
+      functionName: "supplyUsdt",
+      args: [S4_SUPPLY],
+    }),
+  });
+  await publicClient.waitForTransactionReceipt({ hash: supplyHash4 });
+  console.log(`\n  supplyUsdt(${fmt(S4_SUPPLY)}) ✓  — caller: EOA address`);
+
+  // Tua 30 ngày để tích lãi
+  await publicClient.request({ method: "evm_increaseTime", params: [30 * 24 * 60 * 60] });
+  await publicClient.request({ method: "evm_mine", params: [] });
+
+  const s4_cUsdtAfterSupply = await publicClient.readContract({
+    address: COMET_USDT, abi: COMET_ABI,
+    functionName: "balanceOf", args: [account.address],
+  });
+  const s4_interest = s4_cUsdtAfterSupply > s4_cUsdtBefore + S4_SUPPLY
+    ? s4_cUsdtAfterSupply - s4_cUsdtBefore - S4_SUPPLY : 0n;
+  console.log(`  ⏩  +30 ngày → cUSDTv3: ${fmt(s4_cUsdtAfterSupply)}  (lãi: +${fmt(s4_interest)})`);
+
+  // EOA gọi withdrawToRecipient() — USDT đi thẳng đến RECIPIENT_CONTRACT
+  const withdrawHash4 = await walletClient.sendTransaction({
+    to: account.address,
+    data: encodeFunctionData({
+      abi: DELEGATE_ABI,
+      functionName: "withdrawToRecipient",
+      args: [S4_WITHDRAW],
+    }),
+  });
+  await publicClient.waitForTransactionReceipt({ hash: withdrawHash4 });
+  console.log(`  withdrawToRecipient(${fmt(S4_WITHDRAW)}) ✓`);
+
+  // Balances sau
+  const s4_usdtAfter  = await publicClient.readContract({
+    address: USDT_ADDRESS, abi: USDT_ABI,
+    functionName: "balanceOf", args: [account.address],
+  });
+  const s4_cUsdtAfter = await publicClient.readContract({
+    address: COMET_USDT, abi: COMET_ABI,
+    functionName: "balanceOf", args: [account.address],
+  });
+  const s4_rcAfter = await publicClient.readContract({
+    address: USDT_ADDRESS, abi: USDT_ABI,
+    functionName: "balanceOf", args: [RECIPIENT_CONTRACT],
+  });
+
+  console.log(`\n── Balances sau Step 4 ───────────────────────────────────────`);
+  console.log(`  [EOA] USDT    trước: ${fmt(s4_usdtBefore)}   sau: ${fmt(s4_usdtAfter)}`);
+  console.log(`  [EOA] USDT    Δ    : -${fmt(s4_usdtBefore - s4_usdtAfter)}  (đã nạp vào Compound)`);
+  console.log(`  [EOA] cUSDTv3 trước: ${fmt(s4_cUsdtBefore)}   sau: ${fmt(s4_cUsdtAfter)}`);
+  console.log(`  [EOA] Lãi kiếm     : +${fmt(s4_interest)}`);
+  console.log(`  [Recipient] USDT Δ : +${fmt(s4_rcAfter - s4_rcBefore)}`);
+
   // ── Final balances & summary ──────────────────────────────────────────────
 
   const finalOwnerUsdt = await publicClient.readContract({
@@ -698,9 +863,16 @@ async function main() {
   console.log(`  --- Contract → Contract (Step 3) ---`);
   console.log(`  Đã nạp (contract sender)        : ${fmt(C2C_DEPOSIT)}`);
   console.log(`  Lãi kiếm được / 30 ngày         : +${fmt(sc_interest)}`);
-  console.log(`  Rút về contract receiver        : ${fmt(C2C_WITHDRAW)}`);
+  console.log(`  Rút về contract receiver        : ${fmt(safeWithdraw3)}`);
   console.log(`  Còn lại trong Compound          : ${fmt(sc_cUsdtFinal)}`);
   console.log(`  USDT tại contract receiver      : ${fmt(rc_usdtFinal)}`);
+  console.log(`  --- EIP-7702 Smart Account (Step 4) ---`);
+  console.log(`  EOA upgraded to smart account   : ${account.address}`);
+  console.log(`  Recipient configured            : ${RECIPIENT_CONTRACT}`);
+  console.log(`  Đã nạp (EOA smart account)      : ${fmt(S4_SUPPLY)}`);
+  console.log(`  Lãi kiếm được / 30 ngày         : +${fmt(s4_interest)}`);
+  console.log(`  Rút về recipient                : ${fmt(S4_WITHDRAW)}`);
+  console.log(`  Còn lại trong Compound          : ${fmt(s4_cUsdtAfter)}`);
   console.log("  All steps completed successfully ✓");
 }
 

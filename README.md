@@ -22,7 +22,15 @@ Simulate **deposit (supply)** and **withdraw** on the Compound v3 USDT market on
 npm install
 ```
 
-## Step 1 — Start Anvil Fork
+## Step 1 — Compile Contract (EIP-7702)
+
+```bash
+forge build
+```
+
+Tạo ra `out/CompoundDelegate.sol/CompoundDelegate.json` — script JS đọc ABI + bytecode từ đây.
+
+## Step 2 — Start Anvil Fork
 
 No API key needed — use a free public RPC:
 
@@ -30,18 +38,20 @@ cast block-number --rpc-url https://eth.llamarpc.com -> lay block number
 
 ```bash
 # Option A: Ankr (recommended)
-anvil --fork-url https://rpc.ankr.com/eth --fork-block-number 24890798 --chain-id 1
+anvil --fork-url https://rpc.ankr.com/eth --fork-block-number 24890798 --chain-id 1 --hardfork prague
 
 # Option B: PublicNode
-anvil --fork-url https://ethereum-rpc.publicnode.com --fork-block-number 24890798 --chain-id 1
+anvil --fork-url https://ethereum-rpc.publicnode.com --fork-block-number 24890798 --chain-id 1 --hardfork prague
 ```
+
+> `--hardfork prague` bật EIP-7702 (Pectra). Cần thiết cho Step 4.
 
 Anvil will log its RPC endpoint: `http://127.0.0.1:8545`
 
 > **Note:** Both RPCs above are non-archive nodes. They only serve recent blocks.
 > Use a block number close to the current chain tip (check with `cast block-number --rpc-url https://rpc.ankr.com/eth`).
 
-## Step 2 — Run the Simulation
+## Step 3 — Run the Simulation
 
 ```bash
 node compound_usdt.js
@@ -99,6 +109,17 @@ Step 3   Contract → Contract (cả sender lẫn receiver đều là contract)
          ├─ SENDER_CONTRACT withdrawTo(RECIPIENT_CONTRACT, 600 USDT)
          ├─ Balance report: sender trước/sau, receiver trước/sau, lãi
          └─ anvil_stopImpersonatingAccount
+
+Step 4   EIP-7702: Upgrade EOA → Smart Account
+         ├─ forge build → compile CompoundDelegate.sol
+         ├─ Deploy implementation contract (code template)
+         ├─ EOA ký signAuthorization({ contractAddress: impl })
+         ├─ Gửi EIP-7702 tx: set EOA code + setRecipient(RECIPIENT_CONTRACT)
+         ├─ EOA giờ có code — gọi supplyUsdt() trực tiếp vào EOA address
+         ├─ Compound thấy EOA là supplier (address(this) == EOA)
+         ├─ ⏩  Tua 30 ngày
+         ├─ EOA gọi withdrawToRecipient() → USDT đến RECIPIENT_CONTRACT
+         └─ Balance report + lãi
 ```
 
 ## Interest Calculation — Is It Accurate?
@@ -183,6 +204,57 @@ await publicClient.request({
 
 USDT is the **base asset** of this Comet instance.  
 `balanceOf` already reflects accrued interest in real-time — no cToken exchange-rate math needed.
+
+### EIP-7702 — EOA thành Smart Account
+
+EIP-7702 (Pectra, tháng 5/2025) cho phép EOA **tạm thời set code** của mình thành một contract, mà không cần deploy contract mới hay chuyển tài sản.
+
+```
+Truyền thống:  EOA ──────────────────────→ Compound
+EIP-7702:      EOA (có code) ────────────→ Compound   ← address(this) vẫn là EOA
+Proxy cũ:      EOA → ProxyContract ──────→ Compound   ← address(this) là proxy
+```
+
+**Cách hoạt động:**
+
+```js
+// 1. Deploy implementation (chỉ là code template, không giữ state)
+const { contractAddress: impl } = await publicClient.waitForTransactionReceipt({
+  hash: await walletClient.deployContract({ abi, bytecode }),
+});
+
+// 2. EOA ký authorization
+const authorization = await walletClient.signAuthorization({
+  contractAddress: impl,
+});
+
+// 3. Gửi EIP-7702 tx — set code + gọi hàm trong cùng 1 tx
+await walletClient.sendTransaction({
+  authorizationList: [authorization],
+  to: account.address,          // gọi vào chính EOA
+  data: encodeFunctionData({
+    abi,
+    functionName: "setRecipient",
+    args: [recipientAddress],
+  }),
+});
+
+// 4. EOA giờ có code — gọi như contract bình thường
+await walletClient.sendTransaction({
+  to: account.address,
+  data: encodeFunctionData({ abi, functionName: "supplyUsdt", args: [amount] }),
+});
+```
+
+**Điểm khác biệt với proxy contract:**
+
+| | Proxy truyền thống | EIP-7702 |
+|---|---|---|
+| Address Compound thấy | Proxy address | **EOA address** |
+| Cần deploy contract mới | Có | Chỉ cần deploy implementation |
+| Storage | Trong proxy | **Trong EOA** |
+| Có thể revoke | Không | Có (sign lại với `address(0)`) |
+| Cần chuyển tài sản | Có | Không |
 
 ## Expected Output
 
