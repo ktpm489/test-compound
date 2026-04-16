@@ -1,0 +1,15 @@
+{
+  "name": "compound-usdt-viem",
+  "version": "1.0.0",
+  "description": "Compound v3 USDT deposit/withdraw simulation with viem + Anvil",
+  "type": "module",
+  "scripts": {
+    "start": "node compound_usdt.js"
+  },
+  "dependencies": {
+    "viem": "^2.21.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
