@@ -791,6 +791,12 @@ async function main() {
   await publicClient.waitForTransactionReceipt({ hash: supplyHash4 });
   console.log(`\n  supplyUsdt(${fmt(S4_SUPPLY)}) ✓  — caller: EOA address`);
 
+  // Đọc balance ngay sau supply — dùng làm baseline tính lãi
+  const s4_cUsdtAfterSupply_baseline = await publicClient.readContract({
+    address: COMET_USDT, abi: COMET_ABI,
+    functionName: "balanceOf", args: [account.address],
+  });
+
   // Tua 30 ngày để tích lãi
   await publicClient.request({ method: "evm_increaseTime", params: [30 * 24 * 60 * 60] });
   await publicClient.request({ method: "evm_mine", params: [] });
@@ -799,8 +805,9 @@ async function main() {
     address: COMET_USDT, abi: COMET_ABI,
     functionName: "balanceOf", args: [account.address],
   });
-  const s4_interest = s4_cUsdtAfterSupply > s4_cUsdtBefore + S4_SUPPLY
-    ? s4_cUsdtAfterSupply - s4_cUsdtBefore - S4_SUPPLY : 0n;
+  // Lãi = balance sau 30 ngày - balance ngay sau supply (baseline)
+  const s4_interest = s4_cUsdtAfterSupply > s4_cUsdtAfterSupply_baseline
+    ? s4_cUsdtAfterSupply - s4_cUsdtAfterSupply_baseline : 0n;
   console.log(`  ⏩  +30 ngày → cUSDTv3: ${fmt(s4_cUsdtAfterSupply)}  (lãi: +${fmt(s4_interest)})`);
 
   // EOA gọi withdrawToRecipient() — USDT đi thẳng đến RECIPIENT_CONTRACT
