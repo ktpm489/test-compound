@@ -42,9 +42,6 @@ const LOCAL_RPC = "http://127.0.0.1:8545";
 
 // Amount to deposit: 1000 USDT
 const DEPOSIT_AMOUNT = parseUnits("1000", 6);
-// Amount to withdraw: 500 USDT
-const WITHDRAW_AMOUNT = parseUnits("500", 6);
-
 // Contract address that will receive the withdrawn USDT
 // Using Binance Cold Wallet — a well-known mainnet contract
 const RECIPIENT_CONTRACT = "0xBE0eB53F46cd790Cd13851d5EFf43D12404d33E8";
@@ -109,6 +106,18 @@ const COMET_ABI = [
     type: "function",
     stateMutability: "nonpayable",
     inputs: [
+      { name: "asset", type: "address" },
+      { name: "amount", type: "uint256" },
+    ],
+    outputs: [],
+  },
+  // Withdraw to a specific address (e.g. a contract)
+  {
+    name: "withdrawTo",
+    type: "function",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "to", type: "address" },
       { name: "asset", type: "address" },
       { name: "amount", type: "uint256" },
     ],
@@ -392,65 +401,164 @@ async function main() {
   );
 
   // ════════════════════════════════════════════════════════════════
-  // STEP 2 — WITHDRAW
+  // Advance time so interest accrues before any withdrawal
   // ════════════════════════════════════════════════════════════════
 
-  console.log(
-    `\n[Step 2] Withdrawing ${fmt(WITHDRAW_AMOUNT)} from Compound v3 USDT market…`
-  );
+  // Advance time by 30 days (Compound v3 accrues interest per second)
+  await publicClient.request({
+    method: "evm_increaseTime",
+    params: [30 * 24 * 60 * 60],
+  });
+  await publicClient.request({ method: "evm_mine", params: [] });
+  console.log("\n  ⏩  Advanced time by 30 days + mined 1 block to accrue interest ✓");
 
-  // Simulate withdraw (checks the call won't revert before sending)
-  const { request: withdrawRequest } = await publicClient.simulateContract({
+  // Snapshot cUSDT balance after 30 days — this is what accrued interest looks like
+  const cUsdtAfter30d = await publicClient.readContract({
     address: COMET_USDT,
     abi: COMET_ABI,
-    functionName: "withdraw",
-    args: [USDT_ADDRESS, WITHDRAW_AMOUNT],
-    account: account.address,
+    functionName: "balanceOf",
+    args: [account.address],
   });
-  console.log("  simulateContract(withdraw) — no revert ✓");
+  const totalInterest = cUsdtAfter30d > DEPOSIT_AMOUNT
+    ? cUsdtAfter30d - DEPOSIT_AMOUNT
+    : 0n;
 
-  // Execute the withdraw
-  const withdrawHash = await walletClient.writeContract(withdrawRequest);
-  const withdrawReceipt = await publicClient.waitForTransactionReceipt({
-    hash: withdrawHash,
-  });
+  console.log("\n── Interest Accrued (after 30 days) ─────────────────────────");
+  console.log(`  Deposited              : ${fmt(DEPOSIT_AMOUNT)}`);
+  console.log(`  cUSDTv3 balance now    : ${fmt(cUsdtAfter30d)}`);
+  console.log(`  Interest earned (30d)  : +${fmt(totalInterest)}`);
 
-  console.log("  withdraw() tx mined ✓");
-  console.log(`  Tx hash  : ${withdrawHash}`);
-  console.log(`  Gas used : ${withdrawReceipt.gasUsed.toLocaleString()} units`);
+  // ════════════════════════════════════════════════════════════════
+  // STEP 2A — WITHDRAW TO SELF (chính chủ)
+  // ════════════════════════════════════════════════════════════════
 
-  // ── Final balances ────────────────────────────────────────────────────────
+  const WITHDRAW_SELF = parseUnits("300", 6);
 
-  const finalUsdt = await publicClient.readContract({
+  console.log(`\n[Step 2A] withdraw() — Rút ${fmt(WITHDRAW_SELF, 6, "USDT")} về chính chủ (${account.address})…`);
+
+  const selfUsdtBefore = await publicClient.readContract({
     address: USDT_ADDRESS,
     abi: USDT_ABI,
     functionName: "balanceOf",
     args: [account.address],
   });
-
-  const finalCUsdt = await publicClient.readContract({
+  const selfCUsdtBefore = await publicClient.readContract({
     address: COMET_USDT,
     abi: COMET_ABI,
     functionName: "balanceOf",
     args: [account.address],
   });
 
-  console.log("\n── Final Balances ────────────────────────────────────────────");
-  console.log(`  USDT wallet balance : ${fmt(finalUsdt)}`);
-  console.log(`  cUSDTv3 balance     : ${fmt(finalCUsdt)}`);
-  console.log(
-    `  Δ USDT vs initial   : ${finalUsdt >= initialUsdt ? "+" : ""}${fmt(finalUsdt - initialUsdt)}`
-  );
-  console.log(`  Δ cUSDTv3 vs initial: -${fmt(initialCUsdt + DEPOSIT_AMOUNT - finalCUsdt - WITHDRAW_AMOUNT + WITHDRAW_AMOUNT)}`);
+  const { request: withdrawSelfRequest } = await publicClient.simulateContract({
+    address: COMET_USDT,
+    abi: COMET_ABI,
+    functionName: "withdraw",
+    args: [USDT_ADDRESS, WITHDRAW_SELF],
+    account: account.address,
+  });
+  const withdrawSelfHash = await walletClient.writeContract(withdrawSelfRequest);
+  const withdrawSelfReceipt = await publicClient.waitForTransactionReceipt({ hash: withdrawSelfHash });
 
-  // ── Summary ───────────────────────────────────────────────────────────────
+  const selfUsdtAfter = await publicClient.readContract({
+    address: USDT_ADDRESS,
+    abi: USDT_ABI,
+    functionName: "balanceOf",
+    args: [account.address],
+  });
+  const selfCUsdtAfter = await publicClient.readContract({
+    address: COMET_USDT,
+    abi: COMET_ABI,
+    functionName: "balanceOf",
+    args: [account.address],
+  });
+
+  console.log(`  Tx hash        : ${withdrawSelfHash}`);
+  console.log(`  Gas used       : ${withdrawSelfReceipt.gasUsed.toLocaleString()} units`);
+  console.log(`\n  Balances (chính chủ):`);
+  console.log(`    USDT  trước  : ${fmt(selfUsdtBefore)}`);
+  console.log(`    USDT  sau    : ${fmt(selfUsdtAfter)}`);
+  console.log(`    Δ USDT       : +${fmt(selfUsdtAfter - selfUsdtBefore)}`);
+  console.log(`    cUSDTv3 trước: ${fmt(selfCUsdtBefore)}`);
+  console.log(`    cUSDTv3 sau  : ${fmt(selfCUsdtAfter)}`);
+  console.log(`    Δ cUSDTv3    : -${fmt(selfCUsdtBefore - selfCUsdtAfter)}`);
+
+  // ════════════════════════════════════════════════════════════════
+  // STEP 2B — WITHDRAW TO CONTRACT ADDRESS
+  // ════════════════════════════════════════════════════════════════
+
+  const WITHDRAW_CONTRACT = parseUnits("200", 6);
+
+  console.log(`\n[Step 2B] withdrawTo() — Rút ${fmt(WITHDRAW_CONTRACT, 6, "USDT")} về contract (${RECIPIENT_CONTRACT})…`);
+
+  const recipientUsdtBefore = await publicClient.readContract({
+    address: USDT_ADDRESS,
+    abi: USDT_ABI,
+    functionName: "balanceOf",
+    args: [RECIPIENT_CONTRACT],
+  });
+  const ownerCUsdtBefore2b = await publicClient.readContract({
+    address: COMET_USDT,
+    abi: COMET_ABI,
+    functionName: "balanceOf",
+    args: [account.address],
+  });
+
+  const { request: withdrawToRequest } = await publicClient.simulateContract({
+    address: COMET_USDT,
+    abi: COMET_ABI,
+    functionName: "withdrawTo",
+    args: [RECIPIENT_CONTRACT, USDT_ADDRESS, WITHDRAW_CONTRACT],
+    account: account.address,
+  });
+  const withdrawToHash = await walletClient.writeContract(withdrawToRequest);
+  const withdrawToReceipt = await publicClient.waitForTransactionReceipt({ hash: withdrawToHash });
+
+  const recipientUsdtAfter = await publicClient.readContract({
+    address: USDT_ADDRESS,
+    abi: USDT_ABI,
+    functionName: "balanceOf",
+    args: [RECIPIENT_CONTRACT],
+  });
+  const ownerCUsdtAfter2b = await publicClient.readContract({
+    address: COMET_USDT,
+    abi: COMET_ABI,
+    functionName: "balanceOf",
+    args: [account.address],
+  });
+
+  console.log(`  Tx hash        : ${withdrawToHash}`);
+  console.log(`  Gas used       : ${withdrawToReceipt.gasUsed.toLocaleString()} units`);
+  console.log(`\n  Balances (contract recipient):`);
+  console.log(`    USDT  trước  : ${fmt(recipientUsdtBefore)}`);
+  console.log(`    USDT  sau    : ${fmt(recipientUsdtAfter)}`);
+  console.log(`    Δ USDT       : +${fmt(recipientUsdtAfter - recipientUsdtBefore)}`);
+  console.log(`\n  Balances (owner cUSDTv3):`);
+  console.log(`    cUSDTv3 trước: ${fmt(ownerCUsdtBefore2b)}`);
+  console.log(`    cUSDTv3 sau  : ${fmt(ownerCUsdtAfter2b)}`);
+  console.log(`    Δ cUSDTv3    : -${fmt(ownerCUsdtBefore2b - ownerCUsdtAfter2b)}`);
+
+  // ── Final balances & summary ──────────────────────────────────────────────
+
+  const finalOwnerUsdt = await publicClient.readContract({
+    address: USDT_ADDRESS,
+    abi: USDT_ABI,
+    functionName: "balanceOf",
+    args: [account.address],
+  });
+  const finalCUsdt = ownerCUsdtAfter2b;
+  const totalWithdrawn = WITHDRAW_SELF + WITHDRAW_CONTRACT;
 
   console.log("\n═══════════════════════════════════════════════════════════");
-  console.log("  Summary");
+  console.log("  Tổng kết (Summary)");
   console.log("═══════════════════════════════════════════════════════════");
-  console.log(`  Deposited  : ${fmt(DEPOSIT_AMOUNT)}`);
-  console.log(`  Withdrawn  : ${fmt(WITHDRAW_AMOUNT)}`);
-  console.log(`  Remaining in Compound: ${fmt(finalCUsdt)}`);
+  console.log(`  Đã nạp (Deposited)              : ${fmt(DEPOSIT_AMOUNT)}`);
+  console.log(`  Lãi kiếm được / 30 ngày         : +${fmt(totalInterest)}`);
+  console.log(`  Rút về chính chủ (Step 2A)      : ${fmt(WITHDRAW_SELF)}`);
+  console.log(`  Rút về contract  (Step 2B)      : ${fmt(WITHDRAW_CONTRACT)}`);
+  console.log(`  Tổng đã rút                     : ${fmt(totalWithdrawn)}`);
+  console.log(`  Còn lại trong Compound          : ${fmt(finalCUsdt)}`);
+  console.log(`  USDT ví chính chủ (cuối)        : ${fmt(finalOwnerUsdt)}`);
+  console.log(`  USDT tại contract recipient     : ${fmt(recipientUsdtAfter)}`);
   console.log("  All steps completed successfully ✓");
 }
 
