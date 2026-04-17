@@ -36,6 +36,12 @@ import { readFileSync } from "fs";
 const EOA_PRIVATE_KEY =
   "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 
+// ── Relayer account ───────────────────────────────────────────────────────────
+// Anvil's second test account — submits txs on behalf of EOA in Step 4
+// EOA chỉ ký authorization (off-chain), relayer trả gas và submit tx
+const RELAYER_PRIVATE_KEY =
+  "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
+
 // ── Protocol addresses (mainnet, không thay đổi) ─────────────────────────────
 const COMET_USDT  = "0x3Afdc9BCA9213A35503b077a6072F3D0d5AB0840"; // cUSDTv3 proxy
 const USDT_ADDRESS = "0xdAC17F958D2ee523a2206206994597C13D831ec7"; // USDT token
@@ -200,7 +206,7 @@ async function fundWithUsdt(publicClient, targetAddress, amount) {
     client: whaleWallet,
   });
 
-  const hash = await usdt.write.approve([targetAddress, amount]);
+  await usdt.write.approve([targetAddress, amount]);
   console.log(`  [fund] Whale approved ${fmt(amount)} to test wallet`);
 
   // Now transfer — use a direct transfer ABI call
@@ -257,6 +263,7 @@ async function main() {
   });
 
   const account = privateKeyToAccount(EOA_PRIVATE_KEY);
+  const relayerAccount = privateKeyToAccount(RELAYER_PRIVATE_KEY);
 
   const walletClient = createWalletClient({
     account,
@@ -264,7 +271,15 @@ async function main() {
     transport: http(LOCAL_RPC),
   });
 
-  console.log(`Wallet address: ${account.address}`);
+  // Relayer wallet — used in Step 4 to submit txs on EOA's behalf
+  const relayerWallet = createWalletClient({
+    account: relayerAccount,
+    chain: mainnet,
+    transport: http(LOCAL_RPC),
+  });
+
+  console.log(`EOA address     : ${account.address}`);
+  console.log(`Relayer address : ${relayerAccount.address}`);
 
   // ── Fund test wallet with USDT from a whale ───────────────────────────────
 
@@ -583,6 +598,18 @@ async function main() {
   const VAULT_ADDRESS = vaultReceipt.contractAddress;
   console.log(`  Vault contract deployed: ${VAULT_ADDRESS}`);
 
+  // Initialize vault: set EOA as owner (required by authorized modifier)
+  const initVaultHash = await walletClient.sendTransaction({
+    to: VAULT_ADDRESS,
+    data: encodeFunctionData({
+      abi: DELEGATE_ABI_SHARED,
+      functionName: "initialize",
+      args: [account.address, "0x0000000000000000000000000000000000000000"],
+    }),
+  });
+  await publicClient.waitForTransactionReceipt({ hash: initVaultHash });
+  console.log(`  Vault initialized (owner = EOA)`);
+
   // Config recipient trong vault
   const setRecipVaultHash = await walletClient.sendTransaction({
     to: VAULT_ADDRESS,
@@ -690,64 +717,100 @@ async function main() {
   console.log(`  [Receiver contract] Δ USDT     : +${fmt(rc_usdtFinal - rc_usdtInit)}`);
 
   // ════════════════════════════════════════════════════════════════
-  // STEP 4 — EIP-7702: Upgrade EOA → Smart Account
+  // STEP 4 — EIP-7702 + Relayer Pattern
   //
-  // EOA ký authorization → Anvil set code EOA = CompoundDelegate
-  // Sau đó EOA tự gọi supplyUsdt / withdrawToRecipient như contract
+  // EOA ký authorization (off-chain) → Relayer submit tx + trả gas
+  // Relayer được cấp quyền qua initialize() + authorized modifier
   // Compound thấy EOA address là supplier — không qua proxy
+  //
+  // Vai trò:
+  //   EOA     — chủ tài khoản, ký authorization, sở hữu USDT/cUSDT
+  //   Relayer — submit mọi tx, trả gas, không cần EOA online
   // ════════════════════════════════════════════════════════════════
 
-  console.log("\n[Step 4] EIP-7702 — Upgrade EOA thành smart account…");
-  console.log(`  EOA: ${account.address}`);
+  console.log("\n[Step 4] EIP-7702 + Relayer — EOA thành smart account…");
+  console.log(`  EOA     : ${account.address}`);
+  console.log(`  Relayer : ${relayerAccount.address}`);
 
-  // Dùng lại artifact đã compile từ Step 3
+  // Cấp ETH cho relayer để trả gas (lấy từ Anvil faucet)
+  await publicClient.request({
+    method: "anvil_setBalance",
+    params: [relayerAccount.address, "0x56BC75E2D63100000"], // 100 ETH
+  });
+
   const DELEGATE_ABI      = DELEGATE_ABI_SHARED;
   const DELEGATE_BYTECODE = DELEGATE_BYTECODE_SHARED;
-
-  // Kiểm tra xem EOA đã có delegation hợp lệ chưa
-  // Delegation designator format: 0xef0100 + 20-byte address = 46 hex chars + "0x" prefix
-  const existingCode = await publicClient.getCode({ address: account.address });
   const DELEGATION_PREFIX = "0xef0100";
+
+  // ── Bước 1: Set code cho EOA (nếu chưa có) ──────────────────
+  const existingCode = await publicClient.getCode({ address: account.address });
   let implAddress;
 
   if (existingCode && existingCode.toLowerCase().startsWith(DELEGATION_PREFIX) && existingCode.length === 46) {
-    // EOA đã có delegation từ lần chạy trước — reuse impl đó tránh nonce conflict
     implAddress = "0x" + existingCode.slice(8);
-    console.log(`  Reusing existing delegation → ${implAddress}`);
+    console.log(`\n  [1/4] Reusing existing delegation → ${implAddress}`);
   } else {
-    // Lần đầu chạy — deploy implementation mới
+    // EOA deploy implementation (chỉ cần 1 lần)
     const deployHash = await walletClient.deployContract({
       abi: DELEGATE_ABI,
       bytecode: DELEGATE_BYTECODE,
     });
     const deployReceipt = await publicClient.waitForTransactionReceipt({ hash: deployHash });
     implAddress = deployReceipt.contractAddress;
-    console.log(`  Implementation deployed: ${implAddress}`);
+    console.log(`\n  [1/4] Implementation deployed: ${implAddress}`);
 
-    // EOA ký authorization và set code
+    // EOA ký authorization — không tốn gas, chỉ là chữ ký
     const authorization = await walletClient.signAuthorization({
       contractAddress: implAddress,
     });
-    console.log(`  EIP-7702 authorization signed ✓`);
+    console.log(`        EOA signed authorization ✓  (off-chain, no gas)`);
 
-    const upgradeHash = await walletClient.sendTransaction({
+    // RELAYER submit tx với authorizationList — relayer trả gas
+    // to: relayerAccount.address (EOA) — tránh gọi vào smart account mới set code
+    // (CompoundDelegate không có fallback() → revert nếu to = EOA address)
+    const upgradeHash = await relayerWallet.sendTransaction({
       authorizationList: [authorization],
-      to: account.address,
+      to: relayerAccount.address,
       data: "0x",
     });
     await publicClient.waitForTransactionReceipt({ hash: upgradeHash });
+    console.log(`        Relayer submitted delegation tx ✓  (relayer paid gas)`);
 
-    // Verify code được set
     const eoaCode = await publicClient.getCode({ address: account.address });
     if (!eoaCode || !eoaCode.toLowerCase().startsWith(DELEGATION_PREFIX)) {
       throw new Error(`EIP-7702 code not set. Got: ${eoaCode}`);
     }
   }
-  console.log(`  EOA code ✓  (delegation → ${implAddress})`);
+  console.log(`        EOA code = ${DELEGATION_PREFIX}…${implAddress.slice(-6)} ✓`);
 
-  // Tx 2: gọi setRecipient bằng sendTransaction + encodeFunctionData
-  // (writeContract có thể conflict với EOA address — dùng nhất quán với supplyUsdt/withdrawToRecipient)
-  const setRecipientHash = await walletClient.sendTransaction({
+  // ── Bước 2: Initialize (set owner + relayer) ─────────────────
+  // Kiểm tra slot 1 — nếu owner đã set thì skip
+  const slot1 = await publicClient.getStorageAt({
+    address: account.address,
+    slot: "0x0000000000000000000000000000000000000000000000000000000000000001",
+  });
+  const currentOwner = slot1 ? ("0x" + slot1.slice(-40)) : null;
+
+  if (currentOwner && currentOwner.toLowerCase() !== "0x0000000000000000000000000000000000000000") {
+    console.log(`\n  [2/4] Already initialized (owner = ${currentOwner})`);
+  } else {
+    // EOA gọi initialize — set owner = EOA, relayer = relayerAccount
+    const initHash = await walletClient.sendTransaction({
+      to: account.address,
+      data: encodeFunctionData({
+        abi: DELEGATE_ABI,
+        functionName: "initialize",
+        args: [account.address, relayerAccount.address],
+      }),
+    });
+    const initReceipt = await publicClient.waitForTransactionReceipt({ hash: initHash });
+    if (initReceipt.status === "reverted") throw new Error("initialize() reverted");
+    console.log(`\n  [2/4] Initialized: owner=${account.address.slice(0,10)}… relayer=${relayerAccount.address.slice(0,10)}…`);
+  }
+
+  // ── Bước 3: Relayer config recipient ─────────────────────────
+  // Relayer gọi setRecipient — EOA không cần online
+  const setRecipientHash = await relayerWallet.sendTransaction({
     to: account.address,
     data: encodeFunctionData({
       abi: DELEGATE_ABI,
@@ -757,26 +820,12 @@ async function main() {
   });
   const setRecipientReceipt = await publicClient.waitForTransactionReceipt({ hash: setRecipientHash });
   if (setRecipientReceipt.status === "reverted") throw new Error("setRecipient() reverted");
-  console.log(`  Recipient configured → ${RECIPIENT_CONTRACT}`);
+  console.log(`\n  [3/4] Relayer set recipient → ${RECIPIENT_CONTRACT}`);
+  console.log(`        (relayer paid gas: ${setRecipientReceipt.gasUsed.toLocaleString()} units)`);
 
-  // Verify qua storage slot 0
-  const slot0 = await publicClient.getStorageAt({
-    address: account.address,
-    slot: "0x0000000000000000000000000000000000000000000000000000000000000000",
-  });
-  const verifiedRecipient = slot0 ? ("0x" + slot0.slice(-40)) : null;
-  if (verifiedRecipient?.toLowerCase() !== RECIPIENT_CONTRACT.toLowerCase()) {
-    // Log warning thay vì throw — proof thực sự là balance thay đổi đúng
-    console.log(`  ⚠ storage slot 0 = ${verifiedRecipient} (expected ${RECIPIENT_CONTRACT})`);
-    console.log(`    Tiếp tục — kết quả sẽ xác nhận qua balance changes`);
-  } else {
-    console.log(`  Verified recipient (slot 0): ${verifiedRecipient} ✓`);
-  }
-
-  // Fund thêm USDT để test Step 4 độc lập
+  // ── Bước 4: Fund + Supply + Withdraw (tất cả do Relayer submit) ──
   await fundWithUsdt(publicClient, account.address, parseUnits("2000", 6));
 
-  // Snapshot balances trước
   const s4_usdtBefore  = await publicClient.readContract({
     address: USDT_ADDRESS, abi: USDT_ABI,
     functionName: "balanceOf", args: [account.address],
@@ -795,11 +844,11 @@ async function main() {
   console.log(`  [EOA] cUSDTv3 : ${fmt(s4_cUsdtBefore)}`);
   console.log(`  [Recipient]   : ${fmt(s4_rcBefore)}`);
 
-  // EOA gọi supplyUsdt() — Compound nhìn thấy EOA là supplier
   const S4_SUPPLY   = parseUnits("500", 6);
   const S4_WITHDRAW = parseUnits("300", 6);
 
-  const supplyHash4 = await walletClient.sendTransaction({
+  // RELAYER gọi supplyUsdt() — address(this) = EOA, Compound thấy EOA là supplier
+  const supplyHash4 = await relayerWallet.sendTransaction({
     to: account.address,
     data: encodeFunctionData({
       abi: DELEGATE_ABI,
@@ -807,10 +856,13 @@ async function main() {
       args: [S4_SUPPLY],
     }),
   });
-  await publicClient.waitForTransactionReceipt({ hash: supplyHash4 });
-  console.log(`\n  supplyUsdt(${fmt(S4_SUPPLY)}) ✓  — caller: EOA address`);
+  const supplyReceipt4 = await publicClient.waitForTransactionReceipt({ hash: supplyHash4 });
+  if (supplyReceipt4.status === "reverted") throw new Error("Step 4: supplyUsdt() reverted");
+  console.log(`\n  [4/4] Relayer called supplyUsdt(${fmt(S4_SUPPLY)}) ✓`);
+  console.log(`        Compound thấy supplier = EOA (${account.address.slice(0,10)}…)`);
+  console.log(`        Relayer paid gas: ${supplyReceipt4.gasUsed.toLocaleString()} units`);
 
-  // Read supply rate before time advance for theoretical interest on S4_SUPPLY only
+  // Read supply rate trước khi tua thời gian
   const util4 = await publicClient.readContract({
     address: COMET_USDT, abi: COMET_ABI, functionName: "getUtilization",
   });
@@ -818,7 +870,6 @@ async function main() {
     address: COMET_USDT, abi: COMET_ABI, functionName: "getSupplyRate", args: [util4],
   });
 
-  // Tua 30 ngày để tích lãi
   await publicClient.request({ method: "evm_increaseTime", params: [30 * 24 * 60 * 60] });
   await publicClient.request({ method: "evm_mine", params: [] });
 
@@ -826,12 +877,11 @@ async function main() {
     address: COMET_USDT, abi: COMET_ABI,
     functionName: "balanceOf", args: [account.address],
   });
-  // Theoretical interest on S4_SUPPLY amount only
   const s4_interest = S4_SUPPLY * BigInt(ratePerSec4) * SECONDS_30D / (10n ** 18n);
   console.log(`  ⏩  +30 ngày → cUSDTv3: ${fmt(s4_cUsdtAfterSupply)}  (lãi: +${fmt(s4_interest)})`);
 
-  // EOA gọi withdrawToRecipient() — USDT đi thẳng đến RECIPIENT_CONTRACT
-  const withdrawHash4 = await walletClient.sendTransaction({
+  // RELAYER gọi withdrawToRecipient()
+  const withdrawHash4 = await relayerWallet.sendTransaction({
     to: account.address,
     data: encodeFunctionData({
       abi: DELEGATE_ABI,
@@ -839,10 +889,11 @@ async function main() {
       args: [S4_WITHDRAW],
     }),
   });
-  await publicClient.waitForTransactionReceipt({ hash: withdrawHash4 });
-  console.log(`  withdrawToRecipient(${fmt(S4_WITHDRAW)}) ✓`);
+  const withdrawReceipt4 = await publicClient.waitForTransactionReceipt({ hash: withdrawHash4 });
+  if (withdrawReceipt4.status === "reverted") throw new Error("Step 4: withdrawToRecipient() reverted");
+  console.log(`        Relayer called withdrawToRecipient(${fmt(S4_WITHDRAW)}) ✓`);
+  console.log(`        Relayer paid gas: ${withdrawReceipt4.gasUsed.toLocaleString()} units`);
 
-  // Balances sau
   const s4_usdtAfter  = await publicClient.readContract({
     address: USDT_ADDRESS, abi: USDT_ABI,
     functionName: "balanceOf", args: [account.address],
@@ -856,12 +907,62 @@ async function main() {
     functionName: "balanceOf", args: [RECIPIENT_CONTRACT],
   });
 
+  // Net position change từ Step 4 = supply - withdraw + interest (trên S4_SUPPLY)
+  const s4_netPosition = S4_SUPPLY - S4_WITHDRAW + s4_interest;
+
   console.log(`\n── Balances sau Step 4 ───────────────────────────────────────`);
-  console.log(`  [EOA] USDT    trước: ${fmt(s4_usdtBefore)}   sau: ${fmt(s4_usdtAfter)}`);
-  console.log(`  [EOA] USDT    Δ    : -${fmt(s4_usdtBefore - s4_usdtAfter)}  (đã nạp vào Compound)`);
-  console.log(`  [EOA] cUSDTv3 trước: ${fmt(s4_cUsdtBefore)}   sau: ${fmt(s4_cUsdtAfter)}`);
-  console.log(`  [EOA] Lãi kiếm     : +${fmt(s4_interest)}`);
-  console.log(`  [Recipient] USDT Δ : +${fmt(s4_rcAfter - s4_rcBefore)}`);
+  console.log(`  [EOA] USDT    trước : ${fmt(s4_usdtBefore)}   sau: ${fmt(s4_usdtAfter)}`);
+  console.log(`  [EOA] USDT    Δ     : -${fmt(s4_usdtBefore - s4_usdtAfter)}  (đã nạp vào Compound)`);
+  console.log(`  [EOA] cUSDTv3 tổng  : ${fmt(s4_cUsdtBefore)} → ${fmt(s4_cUsdtAfter)}  (toàn bộ EOA)`);
+  console.log(`  [Step 4] Nạp        : +${fmt(S4_SUPPLY)}`);
+  console.log(`  [Step 4] Lãi 30 ngày: +${fmt(s4_interest)}`);
+  console.log(`  [Step 4] Rút (→ recipient config): -${fmt(S4_WITHDRAW)}`);
+  console.log(`  [Step 4] Net còn lại: +${fmt(s4_netPosition)}`);
+  console.log(`  [Recipient] USDT Δ  : +${fmt(s4_rcAfter - s4_rcBefore)}`);
+
+  // ── Kiểm tra trạng thái EOA smart account ─────────────────────
+  console.log(`\n── Smart Account Verification ────────────────────────────────`);
+
+  // Code: phải là delegation designator 0xef0100 + impl address
+  const eoaCodeFinal = await publicClient.getCode({ address: account.address });
+  const isDelegate = eoaCodeFinal?.toLowerCase().startsWith(DELEGATION_PREFIX) && eoaCodeFinal.length === 46;
+  console.log(`  Code (EIP-7702)   : ${eoaCodeFinal}`);
+  console.log(`  Delegation valid  : ${isDelegate ? "✓ Yes" : "✗ No"}`);
+  if (isDelegate) {
+    const pointsTo = "0x" + eoaCodeFinal.slice(8);
+    console.log(`  Points to impl    : ${pointsTo}`);
+  }
+
+  // Storage slots — đọc trực tiếp từ EOA's storage
+  const [rawSlot0, rawSlot1, rawSlot2] = await Promise.all([
+    publicClient.getStorageAt({ address: account.address, slot: "0x0000000000000000000000000000000000000000000000000000000000000000" }),
+    publicClient.getStorageAt({ address: account.address, slot: "0x0000000000000000000000000000000000000000000000000000000000000001" }),
+    publicClient.getStorageAt({ address: account.address, slot: "0x0000000000000000000000000000000000000000000000000000000000000002" }),
+  ]);
+  const storedRecipient = rawSlot0 ? "0x" + rawSlot0.slice(-40) : null;
+  const storedOwner     = rawSlot1 ? "0x" + rawSlot1.slice(-40) : null;
+  const storedRelayer   = rawSlot2 ? "0x" + rawSlot2.slice(-40) : null;
+
+  const ownerOk     = storedOwner?.toLowerCase()     === account.address.toLowerCase();
+  const relayerOk   = storedRelayer?.toLowerCase()   === relayerAccount.address.toLowerCase();
+  const recipientOk = storedRecipient?.toLowerCase() === RECIPIENT_CONTRACT.toLowerCase();
+
+  console.log(`\n  Storage slots:`);
+  console.log(`  slot 0 recipient  : ${storedRecipient}  ${recipientOk ? "✓" : "⚠"}`);
+  console.log(`  slot 1 owner      : ${storedOwner}  ${ownerOk ? "✓" : "⚠"}`);
+  console.log(`  slot 2 relayer    : ${storedRelayer}  ${relayerOk ? "✓" : "⚠"}`);
+
+  // Gọi view functions trên EOA như một contract
+  const [eoaUsdtBal, eoaCUsdtBal] = await Promise.all([
+    publicClient.readContract({ address: USDT_ADDRESS, abi: USDT_ABI, functionName: "balanceOf", args: [account.address] }),
+    publicClient.readContract({ address: COMET_USDT,  abi: COMET_ABI, functionName: "balanceOf", args: [account.address] }),
+  ]);
+  console.log(`\n  EOA live balances (via Compound/USDT contracts):`);
+  console.log(`  USDT balance      : ${fmt(eoaUsdtBal)}`);
+  console.log(`  cUSDTv3 balance   : ${fmt(eoaCUsdtBal)}`);
+
+  const allOk = isDelegate && ownerOk && relayerOk && recipientOk;
+  console.log(`\n  Smart account state: ${allOk ? "All checks passed ✓" : "⚠ Some checks failed — see above"}`);
 
   // ── Final balances & summary ──────────────────────────────────────────────
 
@@ -872,7 +973,6 @@ async function main() {
     args: [account.address],
   });
   const finalCUsdt = ownerCUsdtAfter2b;
-  const totalWithdrawn = WITHDRAW_TO_EOA + WITHDRAW_TO_CON;
 
   console.log("\n═══════════════════════════════════════════════════════════");
   console.log("  Tổng kết (Summary)");
@@ -890,13 +990,14 @@ async function main() {
   console.log(`  Rút về contract receiver        : ${fmt(safeWithdraw3)}`);
   console.log(`  Còn lại trong Compound          : ${fmt(sc_cUsdtFinal)}`);
   console.log(`  USDT tại contract receiver      : ${fmt(rc_usdtFinal)}`);
-  console.log(`  --- EIP-7702 Smart Account (Step 4) ---`);
-  console.log(`  EOA upgraded to smart account   : ${account.address}`);
+  console.log(`  --- EIP-7702 + Relayer (Step 4) ---`);
+  console.log(`  EOA (smart account)             : ${account.address}`);
+  console.log(`  Relayer (gas payer)             : ${relayerAccount.address}`);
   console.log(`  Recipient configured            : ${RECIPIENT_CONTRACT}`);
-  console.log(`  Đã nạp (EOA smart account)      : ${fmt(S4_SUPPLY)}`);
+  console.log(`  Đã nạp (relayer submitted)      : ${fmt(S4_SUPPLY)}`);
   console.log(`  Lãi kiếm được / 30 ngày         : +${fmt(s4_interest)}`);
-  console.log(`  Rút về recipient                : ${fmt(S4_WITHDRAW)}`);
-  console.log(`  Còn lại trong Compound          : ${fmt(s4_cUsdtAfter)}`);
+  console.log(`  Rút về recipient (config)       : ${fmt(S4_WITHDRAW)}`);
+  console.log(`  Net còn lại trong Compound      : +${fmt(s4_netPosition)}`);
   console.log("  All steps completed successfully ✓");
 }
 
